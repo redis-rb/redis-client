@@ -126,7 +126,7 @@ class RedisClient
 
       def write(string)
         total = remaining = string.bytesize
-        loop do
+        while true
           case bytes_written = @io.write_nonblock(string, exception: false)
           when Integer
             remaining -= bytes_written
@@ -195,7 +195,7 @@ class RedisClient
         empty_buffer = start >= 0
         read_buffer = nil
 
-        loop do
+        while true
           bytes = if empty_buffer
             @io.read_nonblock([remaining, @chunk_size].max, @buffer, exception: false)
           else
