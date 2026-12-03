@@ -167,7 +167,7 @@ class RedisClient
               @offset = offset + 2
               break
             else
-              int = (int * 10) + chr - 48
+              int = (int * 10) + (chr - 48)
             end
             offset += 1
           else
@@ -177,6 +177,15 @@ class RedisClient
         end
 
         int
+      end
+
+      def gets_signed_integer
+        if getbyte == 45 # "-".ord
+          -gets_integer
+        else
+          @offset -= 1
+          gets_integer
+        end
       end
 
       private

@@ -86,9 +86,38 @@ class RedisClient
     end
 
     def test_load_integer
+      assert_parses 0, ":0\r\n"
+      assert_parses 0, ":-0\r\n"
       assert_parses 42, ":42\r\n"
       assert_parses(-42, ":-42\r\n")
+      assert_parses 10, ":010\r\n"
+      assert_parses 9_223_372_036_854_775_807, ":9223372036854775807\r\n"
+      assert_parses(-9_223_372_036_854_775_808, ":-9223372036854775808\r\n")
       assert_parses 3_492_890_328_409_238_509_324_850_943_850_943_825_024_385, "(3492890328409238509324850943850943825024385\r\n"
+    end
+
+    def test_load_integer_chunked_boundaries
+      one_byte_io = Class.new(StringIO) do
+        def read_nonblock(maxlen, *args, **kwargs)
+          super([maxlen, 1].min, *args, **kwargs)
+        end
+      end
+      two_byte_io = Class.new(StringIO) do
+        def read_nonblock(maxlen, *args, **kwargs)
+          super([maxlen, 2].min, *args, **kwargs)
+        end
+      end
+      four_byte_io = Class.new(StringIO) do
+        def read_nonblock(maxlen, *args, **kwargs)
+          super([maxlen, 4].min, *args, **kwargs)
+        end
+      end
+
+      assert_parses 42, ":42\r\n", io_class: one_byte_io
+      assert_parses(-42, ":-42\r\n", io_class: one_byte_io)
+      assert_parses 9_223_372_036_854_775_807, ":9223372036854775807\r\n", io_class: one_byte_io
+      assert_parses(-42, ":-42\r\n", io_class: two_byte_io)
+      assert_parses [42, 43], "*2\r\n:42\r\n:43\r\n", io_class: four_byte_io
     end
 
     def test_load_double

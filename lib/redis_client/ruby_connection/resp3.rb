@@ -92,7 +92,7 @@ class RedisClient
       elsif type == 58 # ':'.ord
         parse_integer(io)
       elsif type == 40 # '('.ord
-        parse_integer(io)
+        parse_big_integer(io)
       elsif type == 44 # ','.ord
         parse_double(io)
       elsif type == 95 # '_'.ord
@@ -160,7 +160,11 @@ class RedisClient
     end
 
     def parse_integer(io)
-      Integer(io.gets_chomp)
+      io.gets_signed_integer
+    end
+
+    def parse_big_integer(io)
+      Integer(io.gets_chomp, 10)
     end
 
     def parse_double(io)
