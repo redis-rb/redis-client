@@ -10,7 +10,7 @@ module ClientTestHelper
       attr_accessor :failures
     end
 
-    def write(command)
+    def write(command, deadline = nil)
       if self.class.failures.first == command.first
         self.class.failures.shift
         @fail_now = true
@@ -32,8 +32,8 @@ module ClientTestHelper
       super
     end
 
-    def write_multi(commands)
-      commands.each { |c| write(c) }
+    def write_multi(commands, deadline = nil)
+      commands.each { |c| write(c, deadline) }
       nil
     end
   end

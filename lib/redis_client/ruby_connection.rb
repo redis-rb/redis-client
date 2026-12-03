@@ -34,12 +34,12 @@ class RedisClient
 
     SUPPORTS_RESOLV_TIMEOUT = Socket.method(:tcp).parameters.any? { |p| p.last == :resolv_timeout }
 
-    def initialize(config, connect_timeout:, read_timeout:, write_timeout:)
+    def initialize(config, connect_timeout:, read_timeout:, write_timeout:, deadline: nil)
       super(config)
       @connect_timeout = connect_timeout
       @read_timeout = read_timeout
       @write_timeout = write_timeout
-      connect
+      connect(deadline)
     end
 
     def connected?
@@ -61,10 +61,10 @@ class RedisClient
       @io.write_timeout = timeout if @io
     end
 
-    def write(command)
+    def write(command, deadline = nil)
       buffer = RESP3.dump(command)
       begin
-        @io.write(buffer)
+        @io.write(buffer, deadline)
       rescue SystemCallError, IOError, OpenSSL::SSL::SSLError => error
         raise connection_error(error.message)
       rescue Error => error
@@ -74,28 +74,32 @@ class RedisClient
       end
     end
 
-    def write_multi(commands)
+    def write_multi(commands, deadline = nil)
       buffer = nil
       commands.each do |command|
         buffer = RESP3.dump(command, buffer)
       end
       begin
-        @io.write(buffer)
+        @io.write(buffer, deadline)
       rescue SystemCallError, IOError, OpenSSL::SSL::SSLError => error
         raise connection_error(error.message)
       end
     end
 
-    def read(timeout = nil)
+    def read(timeout = nil, deadline = nil)
       if timeout.nil?
-        RESP3.load(@io)
+        RESP3.load(@io, deadline)
       else
-        @io.with_timeout(timeout) { RESP3.load(@io) }
+        @io.with_timeout(timeout) { RESP3.load(@io, deadline) }
       end
     rescue RedisClient::RESP3::Error => error
       raise protocol_error(error.message)
     rescue SystemCallError, IOError, OpenSSL::SSL::SSLError => error
       raise connection_error(error.message)
+    rescue Error => error
+      error._set_config(config)
+      error._set_retry_attempt(@retry_attempt)
+      raise error
     end
 
     def measure_round_trip_delay
@@ -106,20 +110,22 @@ class RedisClient
 
     private
 
-    def connect
+    def connect(deadline = nil)
       @server_key = @config.server_key
       socket = if @config.path
         UNIXSocket.new(@config.path)
       else
+        connect_timeout = deadline_timeout(@connect_timeout, deadline)
         sock = if SUPPORTS_RESOLV_TIMEOUT
           begin
-            Socket.tcp(@config.host, @config.port, connect_timeout: @connect_timeout, resolv_timeout: @connect_timeout)
+            Socket.tcp(@config.host, @config.port, connect_timeout: connect_timeout, resolv_timeout: connect_timeout)
           rescue Errno::ETIMEDOUT => timeout_error
-            timeout_error.message << ": #{@connect_timeout}s"
+            check_deadline!(deadline) if deadline
+            timeout_error.message << ": #{connect_timeout}s"
             raise
           end
         else
-          Socket.tcp(@config.host, @config.port, connect_timeout: @connect_timeout)
+          Socket.tcp(@config.host, @config.port, connect_timeout: connect_timeout)
         end
         # disables Nagle's Algorithm, prevents multiple round trips with MULTI
         sock.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
@@ -133,9 +139,9 @@ class RedisClient
         loop do
           case status = socket.connect_nonblock(exception: false)
           when :wait_readable
-            socket.to_io.wait_readable(@connect_timeout) or raise CannotConnectError.with_config("", config)
+            socket.to_io.wait_readable(deadline_timeout(@connect_timeout, deadline)) or ssl_connect_timed_out!(deadline)
           when :wait_writable
-            socket.to_io.wait_writable(@connect_timeout) or raise CannotConnectError.with_config("", config)
+            socket.to_io.wait_writable(deadline_timeout(@connect_timeout, deadline)) or ssl_connect_timed_out!(deadline)
           when socket
             break
           else
@@ -151,9 +157,15 @@ class RedisClient
       )
       true
     rescue SystemCallError, IOError, OpenSSL::SSL::SSLError, SocketError => error
+      check_deadline!(deadline) if deadline
       raise CannotConnectError, error.message, error.backtrace
     ensure
       socket&.to_io&.close unless defined?(@io) && @io
+    end
+
+    def ssl_connect_timed_out!(deadline)
+      check_deadline!(deadline) if deadline
+      raise CannotConnectError.with_config("", config)
     end
 
     KEEP_ALIVE_INTERVAL = 15 # Same as hiredis defaults

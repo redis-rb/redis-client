@@ -23,10 +23,10 @@ class RedisClient
           @blocking_reads = false
         end
 
-        def gets_chomp
-          fill_buffer(false) if @offset >= @buffer.bytesize
+        def gets_chomp(deadline = nil)
+          fill_buffer(false, @chunk_size, deadline) if @offset >= @buffer.bytesize
           until eol_index = @buffer.byteindex(EOL, @offset)
-            fill_buffer(false)
+            fill_buffer(false, @chunk_size, deadline)
           end
 
           line = @buffer.byteslice(@offset, eol_index - @offset)
@@ -34,17 +34,17 @@ class RedisClient
           line
         end
 
-        def read_chomp(bytes)
-          ensure_remaining(bytes + EOL_SIZE)
+        def read_chomp(bytes, deadline = nil)
+          ensure_remaining(bytes + EOL_SIZE, deadline)
           str = @buffer.byteslice(@offset, bytes)
           @offset += bytes + EOL_SIZE
           str
         end
 
-        private def ensure_line
-          fill_buffer(false) if @offset >= @buffer.bytesize
+        private def ensure_line(deadline)
+          fill_buffer(false, @chunk_size, deadline) if @offset >= @buffer.bytesize
           until @buffer.byteindex(EOL, @offset)
-            fill_buffer(false)
+            fill_buffer(false, @chunk_size, deadline)
           end
         end
       else
@@ -60,10 +60,10 @@ class RedisClient
           @blocking_reads = false
         end
 
-        def gets_chomp
-          fill_buffer(false) if @offset >= @buffer.bytesize
+        def gets_chomp(deadline = nil)
+          fill_buffer(false, @chunk_size, deadline) if @offset >= @buffer.bytesize
           until eol_index = @buffer.index(EOL, @offset)
-            fill_buffer(false)
+            fill_buffer(false, @chunk_size, deadline)
           end
 
           line = @buffer.byteslice(@offset, eol_index - @offset)
@@ -71,17 +71,17 @@ class RedisClient
           line
         end
 
-        def read_chomp(bytes)
-          ensure_remaining(bytes + EOL_SIZE)
+        def read_chomp(bytes, deadline = nil)
+          ensure_remaining(bytes + EOL_SIZE, deadline)
           str = @buffer.byteslice(@offset, bytes)
           @offset += bytes + EOL_SIZE
           str.force_encoding(Encoding::UTF_8)
         end
 
-        private def ensure_line
-          fill_buffer(false) if @offset >= @buffer.bytesize
+        private def ensure_line(deadline)
+          fill_buffer(false, @chunk_size, deadline) if @offset >= @buffer.bytesize
           until @buffer.index(EOL, @offset)
-            fill_buffer(false)
+            fill_buffer(false, @chunk_size, deadline)
           end
         end
       end
@@ -118,13 +118,13 @@ class RedisClient
         end
       end
 
-      def skip(offset)
-        ensure_remaining(offset)
+      def skip(offset, deadline = nil)
+        ensure_remaining(offset, deadline)
         @offset += offset
         nil
       end
 
-      def write(string)
+      def write(string, deadline = nil)
         total = remaining = string.bytesize
         while true
           case bytes_written = @io.write_nonblock(string, exception: false)
@@ -136,9 +136,17 @@ class RedisClient
               return total
             end
           when :wait_readable
-            @io.to_io.wait_readable(@read_timeout) or raise(ReadTimeoutError, "Waited #{@read_timeout} seconds")
+            read_timeout = clamp(@read_timeout, deadline)
+            unless @io.to_io.wait_readable(read_timeout)
+              check_deadline!(deadline)
+              raise ReadTimeoutError, "Waited #{read_timeout} seconds" if read_timeout == @read_timeout
+            end
           when :wait_writable
-            @io.to_io.wait_writable(@write_timeout) or raise(WriteTimeoutError, "Waited #{@write_timeout} seconds")
+            write_timeout = clamp(@write_timeout, deadline)
+            unless @io.to_io.wait_writable(write_timeout)
+              check_deadline!(deadline)
+              raise WriteTimeoutError, "Waited #{write_timeout} seconds" if write_timeout == @write_timeout
+            end
           when nil
             raise Errno::ECONNRESET
           else
@@ -147,16 +155,16 @@ class RedisClient
         end
       end
 
-      def getbyte
+      def getbyte(deadline = nil)
         unless byte = @buffer.getbyte(@offset)
-          ensure_remaining(1)
+          ensure_remaining(1, deadline)
           byte = @buffer.getbyte(@offset)
         end
         @offset += 1
         byte
       end
 
-      def gets_integer
+      def gets_integer(deadline = nil)
         int = 0
         offset = @offset
         while true
@@ -171,33 +179,33 @@ class RedisClient
             end
             offset += 1
           else
-            ensure_line
-            return gets_integer
+            ensure_line(deadline)
+            return gets_integer(deadline)
           end
         end
 
         int
       end
 
-      def gets_signed_integer
-        if getbyte == 45 # "-".ord
-          -gets_integer
+      def gets_signed_integer(deadline = nil)
+        if getbyte(deadline) == 45 # "-".ord
+          -gets_integer(deadline)
         else
           @offset -= 1
-          gets_integer
+          gets_integer(deadline)
         end
       end
 
       private
 
-      def ensure_remaining(bytes)
+      def ensure_remaining(bytes, deadline)
         needed = bytes - (@buffer.bytesize - @offset)
         if needed > 0
-          fill_buffer(true, needed)
+          fill_buffer(true, needed, deadline)
         end
       end
 
-      def fill_buffer(strict, size = @chunk_size)
+      def fill_buffer(strict, size, deadline)
         remaining = size
         buffer_size = @buffer.bytesize
         start = @offset - buffer_size
@@ -224,8 +232,12 @@ class RedisClient
               @offset -= buffer_size
             end
 
-            unless @io.to_io.wait_readable(@read_timeout)
-              raise ReadTimeoutError, "Waited #{@read_timeout} seconds" unless @blocking_reads
+            read_timeout = clamp(@read_timeout, deadline)
+            unless @io.to_io.wait_readable(read_timeout)
+              check_deadline!(deadline)
+              if !@blocking_reads && read_timeout == @read_timeout
+                raise ReadTimeoutError, "Waited #{read_timeout} seconds"
+              end
             end
           when :wait_writable
             # Ref: https://github.com/redis-rb/redis-client/issues/190
@@ -235,7 +247,11 @@ class RedisClient
               @offset -= buffer_size
             end
 
-            @io.to_io.wait_writable(@write_timeout) or raise(WriteTimeoutError, "Waited #{@write_timeout} seconds")
+            write_timeout = clamp(@write_timeout, deadline)
+            unless @io.to_io.wait_writable(write_timeout)
+              check_deadline!(deadline)
+              raise(WriteTimeoutError, "Waited #{write_timeout} seconds") if write_timeout == @write_timeout
+            end
           when nil
             raise EOFError
           else
@@ -253,6 +269,24 @@ class RedisClient
             end
           end
         end
+      end
+
+      # When the wait is shortened to the deadline, an early wakeup (seen on JRuby and
+      # TruffleRuby) must wait again rather than raise a regular timeout.
+      def clamp(timeout, deadline)
+        return timeout unless deadline
+
+        remaining = check_deadline!(deadline)
+        timeout && timeout < remaining ? timeout : remaining
+      end
+
+      def check_deadline!(deadline)
+        return Float::INFINITY if deadline.nil?
+
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise DeadlineExceededError, "Deadline exceeded" if remaining <= 0.0
+
+        remaining
       end
     end
   end

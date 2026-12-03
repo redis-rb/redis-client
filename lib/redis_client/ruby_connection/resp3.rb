@@ -76,8 +76,8 @@ class RedisClient
       dump_array(command, buffer)
     end
 
-    def load(io)
-      parse(io)
+    def load(io, deadline = nil)
+      parse(io, deadline)
     end
 
     def new_buffer
@@ -131,34 +131,34 @@ class RedisClient
       end
     end
 
-    def parse(io)
-      type = io.getbyte
+    def parse(io, deadline)
+      type = io.getbyte(deadline)
       if type == 36 # '$'.ord
-        parse_blob(io)
+        parse_blob(io, deadline)
       elsif type == 42 # '*'.ord
-        parse_array(io)
+        parse_array(io, deadline)
       elsif type == 58 # ':'.ord
-        parse_integer(io)
+        parse_integer(io, deadline)
       elsif type == 43 # '+'.ord
-        parse_string(io)
+        parse_string(io, deadline)
       elsif type == 37 # '%'.ord
-        parse_map(io)
+        parse_map(io, deadline)
       elsif type == 95 # '_'.ord
-        parse_null(io)
+        parse_null(io, deadline)
       elsif type == 45 # '-'.ord
-        parse_error(io)
+        parse_error(io, deadline)
       elsif type == 44 # ','.ord
-        parse_double(io)
+        parse_double(io, deadline)
       elsif type == 35 # '#'.ord
-        parse_boolean(io)
+        parse_boolean(io, deadline)
       elsif type == 126 # '~'.ord
-        parse_set(io)
+        parse_set(io, deadline)
       elsif type == 62 # '>'.ord
-        parse_array(io)
+        parse_array(io, deadline)
       elsif type == 61 # '='.ord
-        parse_verbatim_string(io)
+        parse_verbatim_string(io, deadline)
       elsif type == 40 # '('.ord
-        parse_big_integer(io)
+        parse_big_integer(io, deadline)
       elsif type.nil?
         raise SyntaxError, "Unexpected end of stream"
       else
@@ -166,18 +166,18 @@ class RedisClient
       end
     end
 
-    def parse_string(io)
-      str = io.gets_chomp
+    def parse_string(io, deadline)
+      str = io.gets_chomp(deadline)
       str.force_encoding(Encoding::BINARY) unless str.valid_encoding?
       str.freeze
     end
 
-    def parse_error(io)
-      CommandError.parse(parse_string(io))
+    def parse_error(io, deadline)
+      CommandError.parse(parse_string(io, deadline))
     end
 
-    def parse_boolean(io)
-      case value = io.gets_chomp
+    def parse_boolean(io, deadline)
+      case value = io.gets_chomp(deadline)
       when "t"
         true
       when "f"
@@ -187,53 +187,53 @@ class RedisClient
       end
     end
 
-    def parse_array(io)
-      parse_sequence(io, io.gets_integer)
+    def parse_array(io, deadline)
+      parse_sequence(io, io.gets_integer(deadline), deadline)
     end
 
-    def parse_set(io)
-      parse_sequence(io, io.gets_integer)
+    def parse_set(io, deadline)
+      parse_sequence(io, io.gets_integer(deadline), deadline)
     end
 
     if Hash.new(capacity: 1).default.nil? # Ruby 3.4+
-      def parse_map(io)
-        size = io.gets_integer
+      def parse_map(io, deadline)
+        size = io.gets_integer(deadline)
         hash = Hash.new(capacity: size)
         size.times do
-          hash[parse(io).freeze] = parse(io)
+          hash[parse(io, deadline).freeze] = parse(io, deadline)
         end
         hash
       end
     else
-      def parse_map(io)
+      def parse_map(io, deadline)
         hash = {}
-        io.gets_integer.times do
-          hash[parse(io).freeze] = parse(io)
+        io.gets_integer(deadline).times do
+          hash[parse(io, deadline).freeze] = parse(io, deadline)
         end
         hash
       end
     end
 
-    def parse_sequence(io, size)
+    def parse_sequence(io, size, deadline)
       return if size < 0 # RESP2 nil
 
       array = Array.new(size)
       size.times do |index|
-        array[index] = parse(io)
+        array[index] = parse(io, deadline)
       end
       array
     end
 
-    def parse_integer(io)
-      io.gets_signed_integer
+    def parse_integer(io, deadline)
+      io.gets_signed_integer(deadline)
     end
 
-    def parse_big_integer(io)
-      Integer(io.gets_chomp, 10)
+    def parse_big_integer(io, deadline)
+      Integer(io.gets_chomp(deadline), 10)
     end
 
-    def parse_double(io)
-      case value = io.gets_chomp
+    def parse_double(io, deadline)
+      case value = io.gets_chomp(deadline)
       when "nan"
         Float::NAN
       when "inf"
@@ -245,22 +245,22 @@ class RedisClient
       end
     end
 
-    def parse_null(io)
-      io.skip(EOL_SIZE)
+    def parse_null(io, deadline)
+      io.skip(EOL_SIZE, deadline)
       nil
     end
 
-    def parse_blob(io)
-      bytesize = io.gets_integer
+    def parse_blob(io, deadline)
+      bytesize = io.gets_integer(deadline)
       return if bytesize < 0 # RESP2 nil type
 
-      str = io.read_chomp(bytesize)
+      str = io.read_chomp(bytesize, deadline)
       str.force_encoding(Encoding::BINARY) unless str.valid_encoding?
       str
     end
 
-    def parse_verbatim_string(io)
-      blob = parse_blob(io)
+    def parse_verbatim_string(io, deadline)
+      blob = parse_blob(io, deadline)
       blob.byteslice(4..-1)
     end
   end

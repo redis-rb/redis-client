@@ -40,6 +40,7 @@
 #include "vendor/net.h"
 #include "vendor/hiredis_ssl.h"
 #include <poll.h>
+#include <math.h>
 
 #if !defined(RUBY_ASSERT)
 #  define RUBY_ASSERT(condition) ((void)0)
@@ -63,7 +64,7 @@ static void redis_set_error(redisContext *c, int type, const char *str) {
 }
 
 static VALUE rb_eRedisClientCommandError, rb_eRedisClientConnectionError, rb_eRedisClientCannotConnectError, rb_eRedisClientProtocolError;
-static VALUE rb_eRedisClientReadTimeoutError, rb_eRedisClientWriteTimeoutError;
+static VALUE rb_eRedisClientReadTimeoutError, rb_eRedisClientWriteTimeoutError, rb_eRedisClientDeadlineExceededError;
 static VALUE Redis_Qfalse;
 static ID id_parse;
 
@@ -418,6 +419,46 @@ static VALUE hiredis_set_write_timeout(VALUE self, VALUE timeout_us) {
     return timeout_us;
 }
 
+// `deadline` is either nil or a Float of `Process.clock_gettime(Process::CLOCK_MONOTONIC)` seconds.
+static double hiredis_deadline_remaining(VALUE deadline) {
+    if (NIL_P(deadline)) return INFINITY;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return NUM2DBL(deadline) - ((double)now.tv_sec + (double)now.tv_nsec / 1e9);
+}
+
+static void hiredis_raise_deadline_exceeded(hiredis_connection_t *connection) {
+    ENSURE_CONNECTED(connection);
+    redisContext *context = connection->context;
+    connection->context = NULL;
+    redisNetClose(context);
+    rb_raise(rb_eRedisClientDeadlineExceededError, "Deadline exceeded");
+}
+
+static struct timeval hiredis_clamp_timeout(double remaining, struct timeval timeout) {
+    if (remaining == INFINITY) return timeout;
+
+    long remaining_us = remaining > 0 ? (long)(remaining * 1e6) : 0;
+    if (!hiredis_timeout(&timeout) || remaining_us < (long)timeout.tv_sec * 1000000 + timeout.tv_usec) {
+        timeout.tv_sec = remaining_us / 1000000;
+        timeout.tv_usec = remaining_us % 1000000;
+    }
+    return timeout;
+}
+
+static void hiredis_check_deadline(hiredis_connection_t *connection, VALUE deadline) {
+    if (hiredis_deadline_remaining(deadline) <= 0) {
+        hiredis_raise_deadline_exceeded(connection);
+    }
+}
+
+static struct timeval hiredis_clamp(hiredis_connection_t *connection, VALUE deadline, struct timeval timeout) {
+    double remaining = hiredis_deadline_remaining(deadline);
+    if (remaining <= 0) hiredis_raise_deadline_exceeded(connection);
+    return hiredis_clamp_timeout(remaining, timeout);
+}
+
 static int hiredis_wait_readable(int fd, const struct timeval *timeout, int *isset) {
     struct timeval to;
     struct timeval *toptr = NULL;
@@ -501,7 +542,7 @@ static int hiredis_wait_writable(int fd, const struct timeval *timeout, int *iss
     return 0;
 }
 
-static VALUE hiredis_connect_finish(hiredis_connection_t *connection, redisContext *context) {
+static VALUE hiredis_connect_finish(hiredis_connection_t *connection, redisContext *context, VALUE deadline) {
     if (connection->context && connection->context != context) {
         redisFree(context);
         rb_raise(rb_eRuntimeError, "HiredisConnection is already connected, must be a bug");
@@ -517,7 +558,8 @@ static VALUE hiredis_connect_finish(hiredis_connection_t *connection, redisConte
     socklen_t optlen = sizeof(optval);
 
     /* Wait for socket to become writable */
-    if (hiredis_wait_writable(context->fd, hiredis_timeout(&connection->connect_timeout), &writable) < 0) {
+    struct timeval connect_timeout = hiredis_clamp_timeout(hiredis_deadline_remaining(deadline), connection->connect_timeout);
+    if (hiredis_wait_writable(context->fd, hiredis_timeout(&connect_timeout), &writable) < 0) {
         redis_set_io_error(context, ETIMEDOUT);
         redis_raise_error_and_disconnect(context, rb_eRedisClientCannotConnectError);
     }
@@ -544,7 +586,7 @@ static VALUE hiredis_connect_finish(hiredis_connection_t *connection, redisConte
     return Qtrue;
 }
 
-static void hiredis_init_ssl(hiredis_connection_t *connection, VALUE ssl_param) {
+static void hiredis_init_ssl(hiredis_connection_t *connection, VALUE ssl_param, VALUE deadline) {
     SSL_CONTEXT(ssl_param, ssl_context)
 
     if (redisInitiateSSLWithContext(connection->context, ssl_context->context) != REDIS_OK) {
@@ -555,10 +597,13 @@ static void hiredis_init_ssl(hiredis_connection_t *connection, VALUE ssl_param) 
 
     if (redis_ssl->wantRead) {
         int readable = 0;
-        if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&connection->connect_timeout), &readable) < 0) {
+        struct timeval connect_timeout = hiredis_clamp(connection, deadline, connection->connect_timeout);
+        if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&connect_timeout), &readable) < 0) {
+            hiredis_check_deadline(connection, deadline);
             hiredis_raise_error_and_disconnect(connection, rb_eRedisClientCannotConnectError);
         }
         if (!readable) {
+            hiredis_check_deadline(connection, deadline);
             errno = EAGAIN;
             redis_set_error(connection->context, REDIS_ERR_IO, "SSL Connection Timeout");
             hiredis_raise_error_and_disconnect(connection, rb_eRedisClientReadTimeoutError);
@@ -570,7 +615,7 @@ static void hiredis_init_ssl(hiredis_connection_t *connection, VALUE ssl_param) 
     }
 }
 
-static VALUE hiredis_connect(VALUE self, VALUE path, VALUE host, VALUE port, VALUE ssl_param) {
+static VALUE hiredis_connect(VALUE self, VALUE path, VALUE host, VALUE port, VALUE ssl_param, VALUE deadline) {
     CONNECTION(self, connection);
     if (connection->context) {
         rb_raise(rb_eRuntimeError, "HiredisConnection is already connected, must be a bug");
@@ -591,16 +636,16 @@ static VALUE hiredis_connect(VALUE self, VALUE path, VALUE host, VALUE port, VAL
         redisEnableKeepAlive(context);
     }
 
-    VALUE success = hiredis_connect_finish(connection, context);
+    VALUE success = hiredis_connect_finish(connection, context, deadline);
 
     if (RTEST(success) && !NIL_P(ssl_param)) {
-        hiredis_init_ssl(connection, ssl_param);
+        hiredis_init_ssl(connection, ssl_param, deadline);
     }
 
     return success;
 }
 
-static VALUE hiredis_reconnect(VALUE self, VALUE is_unix, VALUE ssl_param) {
+static VALUE hiredis_reconnect(VALUE self, VALUE is_unix, VALUE ssl_param, VALUE deadline) {
     CONNECTION(self, connection);
     if (!connection->context) {
         return Qfalse;
@@ -613,7 +658,7 @@ static VALUE hiredis_reconnect(VALUE self, VALUE is_unix, VALUE ssl_param) {
     connection->context = NULL;
     hiredis_reconnect_nogvl(context);
 
-    VALUE success = hiredis_connect_finish(connection, context);
+    VALUE success = hiredis_connect_finish(connection, context, deadline);
 
     if (RTEST(success)) {
         if (!RTEST(is_unix)) {
@@ -621,7 +666,7 @@ static VALUE hiredis_reconnect(VALUE self, VALUE is_unix, VALUE ssl_param) {
         }
 
         if (RTEST(ssl_param)) {
-            hiredis_init_ssl(connection, ssl_param);
+            hiredis_init_ssl(connection, ssl_param, deadline);
         }
     }
 
@@ -666,7 +711,7 @@ static VALUE hiredis_write(VALUE self, VALUE command) {
     return Qnil;
 }
 
-static VALUE hiredis_flush(VALUE self) {
+static VALUE hiredis_flush(VALUE self, VALUE deadline) {
     CONNECTION(self, connection);
 
     int wdone = 0;
@@ -686,13 +731,16 @@ static VALUE hiredis_flush(VALUE self) {
         // would spin with the GVL held and never honor write_timeout.
         if (!wdone) {
             int writable = 0;
+            struct timeval write_timeout = hiredis_clamp(connection, deadline, connection->write_timeout);
 
-            if (hiredis_wait_writable(connection->context->fd, hiredis_timeout(&connection->write_timeout), &writable) < 0) {
+            if (hiredis_wait_writable(connection->context->fd, hiredis_timeout(&write_timeout), &writable) < 0) {
+                hiredis_check_deadline(connection, deadline);
                 hiredis_raise_error_and_disconnect(connection, rb_eRedisClientWriteTimeoutError);
             }
 
             if (!writable) {
                 errno = EAGAIN;
+                hiredis_check_deadline(connection, deadline);
                 hiredis_raise_error_and_disconnect(connection, rb_eRedisClientWriteTimeoutError);
             }
         }
@@ -704,8 +752,9 @@ static VALUE hiredis_flush(VALUE self) {
 
 #define HIREDIS_FATAL_CONNECTION_ERROR -1
 #define HIREDIS_CLIENT_TIMEOUT -2
+#define HIREDIS_DEADLINE_EXCEEDED -3
 
-static int hiredis_read_internal(hiredis_connection_t *connection, VALUE *reply) {
+static int hiredis_read_internal(hiredis_connection_t *connection, VALUE deadline, VALUE *reply) {
     void *redis_reply = NULL;
 
     // This array being on the stack, the GC won't move nor collect it.
@@ -736,14 +785,18 @@ static int hiredis_read_internal(hiredis_connection_t *connection, VALUE *reply)
 
         if (errno == EAGAIN) {
             int readable = 0;
+            if (hiredis_deadline_remaining(deadline) <= 0) {
+                return HIREDIS_DEADLINE_EXCEEDED;
+            }
+            struct timeval read_timeout = hiredis_clamp(connection, deadline, connection->read_timeout);
 
-            if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&connection->read_timeout), &readable) < 0) {
-                return HIREDIS_CLIENT_TIMEOUT;
+            if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&read_timeout), &readable) < 0) {
+                return hiredis_deadline_remaining(deadline) <= 0 ? HIREDIS_DEADLINE_EXCEEDED : HIREDIS_CLIENT_TIMEOUT;
             }
 
             if (!readable) {
                 errno = EAGAIN;
-                return HIREDIS_CLIENT_TIMEOUT;
+                return hiredis_deadline_remaining(deadline) <= 0 ? HIREDIS_DEADLINE_EXCEEDED : HIREDIS_CLIENT_TIMEOUT;
             }
 
             /* Retry */
@@ -765,12 +818,12 @@ static int hiredis_read_internal(hiredis_connection_t *connection, VALUE *reply)
     return 0;
 }
 
-static VALUE hiredis_read(VALUE self) {
+static VALUE hiredis_read(VALUE self, VALUE deadline) {
     CONNECTION(self, connection);
     ENSURE_CONNECTED(connection);
 
     VALUE reply = Qnil;
-    switch (hiredis_read_internal(connection, &reply)) {
+    switch (hiredis_read_internal(connection, deadline, &reply)) {
         case HIREDIS_FATAL_CONNECTION_ERROR:
             // The error is unrecoverable, we eagerly close the connection to ensure
             // it won't be re-used.
@@ -780,6 +833,9 @@ static VALUE hiredis_read(VALUE self) {
             // The timeout might have been expected (e.g. `PubSub#next_event`).
             // we let the caller decide if the connection should be closed.
             rb_raise(rb_eRedisClientReadTimeoutError, "Unknown Error (hiredis_read)");
+            break;
+        case HIREDIS_DEADLINE_EXCEEDED:
+            hiredis_raise_deadline_exceeded(connection);
             break;
     }
 
@@ -918,6 +974,9 @@ RUBY_FUNC_EXPORTED void Init_hiredis_connection(void) {
     rb_eRedisClientWriteTimeoutError = rb_const_get(rb_cRedisClient, rb_intern("WriteTimeoutError"));
     rb_global_variable(&rb_eRedisClientWriteTimeoutError);
 
+    rb_eRedisClientDeadlineExceededError = rb_const_get(rb_cRedisClient, rb_intern("DeadlineExceededError"));
+    rb_global_variable(&rb_eRedisClientDeadlineExceededError);
+
     VALUE rb_cHiredisConnection = rb_define_class_under(rb_cRedisClient, "HiredisConnection", rb_cObject);
     rb_define_alloc_func(rb_cHiredisConnection, hiredis_alloc);
 
@@ -925,13 +984,13 @@ RUBY_FUNC_EXPORTED void Init_hiredis_connection(void) {
     rb_define_private_method(rb_cHiredisConnection, "read_timeout_us=", hiredis_set_read_timeout, 1);
     rb_define_private_method(rb_cHiredisConnection, "write_timeout_us=", hiredis_set_write_timeout, 1);
 
-    rb_define_private_method(rb_cHiredisConnection, "_connect", hiredis_connect, 4);
-    rb_define_private_method(rb_cHiredisConnection, "_reconnect", hiredis_reconnect, 2);
+    rb_define_private_method(rb_cHiredisConnection, "_connect", hiredis_connect, 5);
+    rb_define_private_method(rb_cHiredisConnection, "_reconnect", hiredis_reconnect, 3);
     rb_define_method(rb_cHiredisConnection, "connected?", hiredis_connected_p, 0);
 
     rb_define_private_method(rb_cHiredisConnection, "_write", hiredis_write, 1);
-    rb_define_private_method(rb_cHiredisConnection, "_read", hiredis_read, 0);
-    rb_define_private_method(rb_cHiredisConnection, "flush", hiredis_flush, 0);
+    rb_define_private_method(rb_cHiredisConnection, "_read", hiredis_read, 1);
+    rb_define_private_method(rb_cHiredisConnection, "flush", hiredis_flush, 1);
     rb_define_private_method(rb_cHiredisConnection, "_close", hiredis_close, 0);
     rb_define_method(rb_cHiredisConnection, "measure_round_trip_delay", hiredis_measure_round_trip_delay, 0);
 

@@ -73,6 +73,31 @@ module RedisClientTests
     assert_instance_of Integer, @redis.size
   end
 
+  def test_with_deadline_applies_to_the_block
+    redis = new_client(timeout: 5)
+    start = RedisClient.now
+    redis.with(deadline: 0.2) do |client|
+      assert_raises RedisClient::DeadlineExceededError do
+        client.call("BLPOP", "with-deadline-list", "1")
+      end
+    end
+    assert_operator RedisClient.now - start, :<, 0.8
+
+    assert_equal "PONG", redis.call("PING")
+  ensure
+    redis&.close
+  end
+
+  def test_with_expired_deadline
+    @redis.with(deadline: 0) do |client|
+      assert_raises RedisClient::DeadlineExceededError do
+        client.call("PING")
+      end
+    end
+
+    assert_equal "PONG", @redis.call("PING")
+  end
+
   def test_status_strings_are_frozen
     assert_predicate @redis.call("SET", "str", "42"), :frozen?
     assert_predicate @redis.call("PING"), :frozen?

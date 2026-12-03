@@ -198,8 +198,12 @@ class RedisClient
     end
 
     def test_load_missing_type_byte
+      io = StringIO.new("".b)
+      def io.getbyte(_deadline)
+        super()
+      end
       error = assert_raises RESP3::Error do
-        RESP3.load(StringIO.new("".b))
+        RESP3.load(io)
       end
       assert_includes error.message, "end of stream"
     end

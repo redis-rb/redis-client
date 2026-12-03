@@ -67,6 +67,38 @@ class RedisClient
       end
     end
 
+    def test_deadline_caps_slow_sentinels
+      Toxiproxy[/sentinel_.*/].downstream(:latency, latency: 2_000).apply do
+        client = @config.new_client
+        start = RedisClient.now
+        assert_raises DeadlineExceededError do
+          client.with(deadline: 0.3) { client.call("PING") }
+        end
+        assert_operator RedisClient.now - start, :<, 0.6
+        refute_predicate @config, :resolved?
+      end
+    end
+
+    def test_deadline_skips_sentinel_delays_that_would_overrun_it
+      Toxiproxy[/sentinel_.*/].down do
+        client = @config.new_client
+        start = RedisClient.now
+        error = assert_raises DeadlineExceededError do
+          client.with(deadline: 0.1) { client.call("PING") }
+        end
+        assert_operator RedisClient.now - start, :<, SentinelConfig::SENTINEL_DELAY
+        assert_kind_of ConnectionError, error.cause
+      end
+    end
+
+    def test_check_role_skips_the_delay_that_would_overrun_the_deadline
+      start = RedisClient.now
+      assert_raises FailoverError do
+        @config.check_role!("slave", RedisClient.now + 0.1)
+      end
+      assert_operator RedisClient.now - start, :<, SentinelConfig::SENTINEL_DELAY
+    end
+
     class SentinelClientMock
       attr_reader :close_count
 
