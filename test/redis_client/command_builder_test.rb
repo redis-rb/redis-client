@@ -36,6 +36,47 @@ class RedisClient
       assert_equal ["a", "b", "c"], CommandBuilder.generate(%i(a b c))
     end
 
+    def test_positional_with_kwargs
+      assert_equal(
+        ["SET", "k", "v", "ex", "60", "nx", "mode", "fast", "ratio", "1.5"],
+        call("SET", "k", "v", ex: 60, nx: true, xx: false, px: nil, mode: :fast, ratio: 1.5),
+      )
+    end
+
+    def test_empty_command
+      assert_raises ArgumentError do
+        call
+      end
+
+      assert_raises ArgumentError do
+        call(ex: false, px: nil)
+      end
+    end
+
+    def test_unsupported_type
+      assert_raises TypeError do
+        call("SET", Object.new)
+      end
+
+      assert_raises TypeError do
+        call("SET", "k", ex: Object.new)
+      end
+
+      assert_raises TypeError do
+        call("SET", "k", ex: [1, 2])
+      end
+    end
+
+    def test_to_ary_and_enumerable
+      custom = Struct.new(:items) do
+        def to_ary
+          items
+        end
+      end
+      assert_equal ["a", "b", "c"], call("a", custom.new(["b", :c]))
+      assert_equal ["a", "b"], CommandBuilder.generate(["a", "b"].each)
+    end
+
     private
 
     def call(*args, **kwargs)

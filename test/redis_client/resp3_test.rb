@@ -73,6 +73,47 @@ class RedisClient
       assert_dumps [my_string_class.new("Hello")], "*1\r\n$5\r\nHello\r\n"
     end
 
+    def test_dump_empty_and_large_headers
+      assert_dumps [], "*0\r\n"
+      assert_dumps [""], "*1\r\n$0\r\n\r\n"
+
+      str127 = "a" * 127
+      assert_dumps [str127], "*1\r\n$127\r\n#{str127}\r\n"
+
+      str128 = "a" * 128
+      assert_dumps [str128], "*1\r\n$128\r\n#{str128}\r\n"
+
+      many = Array.new(128, "x")
+      assert_dumps many, "*128\r\n#{"$1\r\nx\r\n" * 128}"
+    end
+
+    def test_dump_append_buffer_with_fallback
+      buffer = RESP3.dump(["GET", "a"])
+      RESP3.dump(["PRINT", [1, 2]], buffer)
+      RESP3.dump(["HSET", "k", { "fée" => 1 }], buffer)
+
+      expected = "*2\r\n$3\r\nGET\r\n$1\r\na\r\n" \
+        "*3\r\n$5\r\nPRINT\r\n$1\r\n1\r\n$1\r\n2\r\n" \
+        "*4\r\n$4\r\nHSET\r\n$1\r\nk\r\n$4\r\nfée\r\n$1\r\n1\r\n"
+      assert_equal expected.b, buffer
+      assert_equal Encoding::BINARY, buffer.encoding
+    end
+
+    def test_dump_utf8_buffer_rollback
+      buffer = +"fée"
+      RESP3.dump(["PRINT", { "a" => 1 }], buffer)
+      assert_equal "fée*3\r\n$5\r\nPRINT\r\n$1\r\na\r\n$1\r\n1\r\n", buffer
+    end
+
+    def test_dump_to_ary
+      custom = Struct.new(:items) do
+        def to_ary
+          items
+        end
+      end
+      assert_dumps ["PRINT", custom.new([1, "fée"])], "*3\r\n$5\r\nPRINT\r\n$1\r\n1\r\n$4\r\nfée\r\n"
+    end
+
     def test_load_blob_string
       assert_parses "Hello World!", "$12\r\nHello World!\r\n"
     end
