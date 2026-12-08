@@ -81,7 +81,7 @@ class RedisClient
     end
 
     def new_buffer
-      String.new(encoding: Encoding::BINARY, capacity: 127)
+      String.new(capacity: 127)
     end
 
     def dump_any(object, buffer)
@@ -133,32 +133,32 @@ class RedisClient
 
     def parse(io)
       type = io.getbyte
-      if type == 35 # '#'.ord
-        parse_boolean(io)
-      elsif type == 36 # '$'.ord
+      if type == 36 # '$'.ord
         parse_blob(io)
-      elsif type == 43 # '+'.ord
-        parse_string(io)
-      elsif type == 61 # '='.ord
-        parse_verbatim_string(io)
-      elsif type == 45 # '-'.ord
-        parse_error(io)
-      elsif type == 58 # ':'.ord
-        parse_integer(io)
-      elsif type == 40 # '('.ord
-        parse_big_integer(io)
-      elsif type == 44 # ','.ord
-        parse_double(io)
-      elsif type == 95 # '_'.ord
-        parse_null(io)
       elsif type == 42 # '*'.ord
         parse_array(io)
+      elsif type == 58 # ':'.ord
+        parse_integer(io)
+      elsif type == 43 # '+'.ord
+        parse_string(io)
       elsif type == 37 # '%'.ord
         parse_map(io)
+      elsif type == 95 # '_'.ord
+        parse_null(io)
+      elsif type == 45 # '-'.ord
+        parse_error(io)
+      elsif type == 44 # ','.ord
+        parse_double(io)
+      elsif type == 35 # '#'.ord
+        parse_boolean(io)
       elsif type == 126 # '~'.ord
         parse_set(io)
       elsif type == 62 # '>'.ord
         parse_array(io)
+      elsif type == 61 # '='.ord
+        parse_verbatim_string(io)
+      elsif type == 40 # '('.ord
+        parse_big_integer(io)
       elsif type.nil?
         raise SyntaxError, "Unexpected end of stream"
       else
@@ -195,12 +195,23 @@ class RedisClient
       parse_sequence(io, io.gets_integer)
     end
 
-    def parse_map(io)
-      hash = {}
-      io.gets_integer.times do
-        hash[parse(io).freeze] = parse(io)
+    if Hash.new(capacity: 1).default.nil? # Ruby 3.4+
+      def parse_map(io)
+        size = io.gets_integer
+        hash = Hash.new(capacity: size)
+        size.times do
+          hash[parse(io).freeze] = parse(io)
+        end
+        hash
       end
-      hash
+    else
+      def parse_map(io)
+        hash = {}
+        io.gets_integer.times do
+          hash[parse(io).freeze] = parse(io)
+        end
+        hash
+      end
     end
 
     def parse_sequence(io, size)
