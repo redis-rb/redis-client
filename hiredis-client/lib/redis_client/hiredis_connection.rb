@@ -71,17 +71,17 @@ class RedisClient
     end
 
     def connect_timeout=(timeout)
-      self.connect_timeout_us = timeout ? (timeout * 1_000_000).to_i : 0
+      self.connect_timeout_us = timeout ? (timeout * 1_000_000).to_i : nil
       @connect_timeout = timeout
     end
 
     def read_timeout=(timeout)
-      self.read_timeout_us = timeout ? (timeout * 1_000_000).to_i : 0
+      self.read_timeout_us = timeout ? (timeout * 1_000_000).to_i : nil
       @read_timeout = timeout
     end
 
     def write_timeout=(timeout)
-      self.write_timeout_us = timeout ? (timeout * 1_000_000).to_i : 0
+      self.write_timeout_us = timeout ? (timeout * 1_000_000).to_i : nil
       @write_timeout = timeout
     end
 
@@ -90,7 +90,7 @@ class RedisClient
         _read
       else
         previous_timeout = @read_timeout
-        self.read_timeout = timeout
+        self.read_timeout = timeout == 0 ? nil : timeout
         begin
           _read
         ensure

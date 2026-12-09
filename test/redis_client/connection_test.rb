@@ -109,6 +109,20 @@ class RedisClient
       end
     end
 
+    def test_zero_read_timeout_does_not_wait
+      @redis.call("PING") # pre-connect
+      @redis.read_timeout = 0
+      assert_raises RedisClient::ReadTimeoutError do
+        @redis.call("BLPOP", "zero-timeout-list", "1")
+      end
+    end
+
+    def test_nil_read_timeout_waits
+      @redis.call("PING") # pre-connect
+      @redis.read_timeout = nil
+      assert_nil @redis.call("BLPOP", "nil-timeout-list", "0.1")
+    end
+
     def test_reconnect_on_next_try
       value = "a" * 75
       @redis.call("SET", "foo", value)
