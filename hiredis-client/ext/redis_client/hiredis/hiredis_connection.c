@@ -382,24 +382,37 @@ static inline void hiredis_raise_error_and_disconnect(hiredis_connection_t *conn
     redis_raise_error_and_disconnect(context, timeout_error);
 }
 
+// A nil timeout (no limit) is stored as tv_sec = -1, so that a zero timeval can mean
+// "don't wait", like `IO#wait_readable(0)` in the Ruby driver.
+static void hiredis_set_timeout(struct timeval *timeout, VALUE timeout_us) {
+    if (NIL_P(timeout_us)) {
+        timeout->tv_sec = -1;
+        timeout->tv_usec = 0;
+    } else {
+        timeout->tv_sec = NUM2INT(timeout_us) / 1000000;
+        timeout->tv_usec = NUM2INT(timeout_us) % 1000000;
+    }
+}
+
+static inline const struct timeval *hiredis_timeout(const struct timeval *timeout) {
+    return timeout->tv_sec < 0 ? NULL : timeout;
+}
+
 static VALUE hiredis_set_connect_timeout(VALUE self, VALUE timeout_us) {
     CONNECTION(self, connection);
-    connection->connect_timeout.tv_sec = NUM2INT(timeout_us) / 1000000;
-    connection->connect_timeout.tv_usec = NUM2INT(timeout_us) % 1000000;
+    hiredis_set_timeout(&connection->connect_timeout, timeout_us);
     return timeout_us;
 }
 
 static VALUE hiredis_set_read_timeout(VALUE self, VALUE timeout_us) {
     CONNECTION(self, connection);
-    connection->read_timeout.tv_sec = NUM2INT(timeout_us) / 1000000;
-    connection->read_timeout.tv_usec = NUM2INT(timeout_us) % 1000000;
+    hiredis_set_timeout(&connection->read_timeout, timeout_us);
     return timeout_us;
 }
 
 static VALUE hiredis_set_write_timeout(VALUE self, VALUE timeout_us) {
     CONNECTION(self, connection);
-    connection->write_timeout.tv_sec = NUM2INT(timeout_us) / 1000000;
-    connection->write_timeout.tv_usec = NUM2INT(timeout_us) % 1000000;
+    hiredis_set_timeout(&connection->write_timeout, timeout_us);
     return timeout_us;
 }
 
@@ -415,7 +428,7 @@ static int hiredis_wait_readable(int fd, const struct timeval *timeout, int *iss
     rb_fd_set(fd, &fds);
 
     /* rb_thread_{fd_,}select modifies the passed timeval, so we pass a copy */
-    if (timeout != NULL && (timeout->tv_sec || timeout->tv_usec)) {
+    if (timeout != NULL) {
         memcpy(&to, timeout, sizeof(to));
         toptr = &to;
     }
@@ -457,7 +470,7 @@ static int hiredis_wait_writable(int fd, const struct timeval *timeout, int *iss
     rb_fd_set(fd, &fds);
 
     /* rb_thread_{fd_,}select modifies the passed timeval, so we pass a copy */
-    if (timeout != NULL && (timeout->tv_sec || timeout->tv_usec)) {
+    if (timeout != NULL) {
         memcpy(&to, timeout, sizeof(to));
         toptr = &to;
     }
@@ -502,7 +515,7 @@ static VALUE hiredis_connect_finish(hiredis_connection_t *connection, redisConte
     socklen_t optlen = sizeof(optval);
 
     /* Wait for socket to become writable */
-    if (hiredis_wait_writable(context->fd, &connection->connect_timeout, &writable) < 0) {
+    if (hiredis_wait_writable(context->fd, hiredis_timeout(&connection->connect_timeout), &writable) < 0) {
         redis_set_io_error(context, ETIMEDOUT);
         redis_raise_error_and_disconnect(context, rb_eRedisClientCannotConnectError);
     }
@@ -540,7 +553,7 @@ static void hiredis_init_ssl(hiredis_connection_t *connection, VALUE ssl_param) 
 
     if (redis_ssl->wantRead) {
         int readable = 0;
-        if (hiredis_wait_readable(connection->context->fd, &connection->connect_timeout, &readable) < 0) {
+        if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&connection->connect_timeout), &readable) < 0) {
             hiredis_raise_error_and_disconnect(connection, rb_eRedisClientCannotConnectError);
         }
         if (!readable) {
@@ -562,7 +575,7 @@ static VALUE hiredis_connect(VALUE self, VALUE path, VALUE host, VALUE port, VAL
     }
 
     redisOptions options = {
-        .connect_timeout = &connection->connect_timeout,
+        .connect_timeout = hiredis_timeout(&connection->connect_timeout),
         .options = REDIS_OPT_NONBLOCK
     };
     if (RTEST(path)) {
@@ -672,7 +685,7 @@ static VALUE hiredis_flush(VALUE self) {
         if (!wdone) {
             int writable = 0;
 
-            if (hiredis_wait_writable(connection->context->fd, &connection->write_timeout, &writable) < 0) {
+            if (hiredis_wait_writable(connection->context->fd, hiredis_timeout(&connection->write_timeout), &writable) < 0) {
                 hiredis_raise_error_and_disconnect(connection, rb_eRedisClientWriteTimeoutError);
             }
 
@@ -722,7 +735,7 @@ static int hiredis_read_internal(hiredis_connection_t *connection, VALUE *reply)
         if (errno == EAGAIN) {
             int readable = 0;
 
-            if (hiredis_wait_readable(connection->context->fd, &connection->read_timeout, &readable) < 0) {
+            if (hiredis_wait_readable(connection->context->fd, hiredis_timeout(&connection->read_timeout), &readable) < 0) {
                 return HIREDIS_CLIENT_TIMEOUT;
             }
 
@@ -790,6 +803,7 @@ static inline double diff_timespec_ms(const struct timespec *time1, const struct
 }
 
 static inline int timeval_to_msec(struct timeval duration) {
+    if (duration.tv_sec < 0) return -1;
     return (int)(duration.tv_sec * 1000 + duration.tv_usec / 1000);
 }
 
