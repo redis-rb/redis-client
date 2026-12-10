@@ -350,7 +350,9 @@ static inline void redis_raise_error_and_disconnect(redisContext *context, VALUE
     if (context->err) {
       strncpy(errstr, context->errstr, 128);
     }
-    redisNetClose(context);
+    int saved_errno = errno;
+    redisFree(context);
+    errno = saved_errno;
 
     if (!err) {
         rb_raise(timeout_error, "Unknown Error (redis_raise_error_and_disconnect)");

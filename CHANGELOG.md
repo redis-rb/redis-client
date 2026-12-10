@@ -1,5 +1,6 @@
 # Unreleased
 
+- hiredis-client: Fix a memory leak when a connection was closed after an error (e.g. connection lost, protocol error, failed connect).
 - hiredis-client: Fix a crash (segfault at `0x8` in `redisBufferWrite`/`redisBufferRead`) when a `pubsub` client is used concurrently by a reader and a writer thread and the connection is lost.
 - hiredis-client: Honor `write_timeout` on SSL connections when the server stops reading. Previously the write busy-looped indefinitely.
 - hiredis-client: Treat a `0` `read_timeout`, `write_timeout` or `connect_timeout` as "don't wait", like the Ruby driver. Previously it meant no timeout at all. A `nil` timeout still means no timeout.
