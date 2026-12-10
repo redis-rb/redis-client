@@ -76,6 +76,7 @@ class RedisClient
       @connect_timeout = connect_timeout
       @read_timeout = read_timeout
       @write_timeout = write_timeout
+      @deadline = nil
       @command_builder = config.command_builder
       @pid = PIDCache.pid
       @nodes = [self].freeze
@@ -163,6 +164,7 @@ class RedisClient
 
   ProtocolError = Class.new(Error)
   UnsupportedServer = Class.new(Error)
+  DeadlineExceededError = Class.new(Error)
 
   ConnectionError = Class.new(Error)
   CannotConnectError = Class.new(ConnectionError)
@@ -323,8 +325,12 @@ class RedisClient
     1
   end
 
-  def with(_options = nil)
-    yield self
+  def with(options = nil)
+    if options && (seconds = options[:deadline])
+      with_deadline_at(RedisClient.now + seconds) { yield self }
+    else
+      yield self
+    end
   end
   alias_method :then, :with
 
@@ -362,7 +368,7 @@ class RedisClient
     command = @command_builder.generate(command, kwargs)
     result = ensure_connected do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, nil)
+        connection.call(command, nil, @deadline)
       end
     end
 
@@ -377,7 +383,7 @@ class RedisClient
     command = @command_builder.generate(command)
     result = ensure_connected do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, nil)
+        connection.call(command, nil, @deadline)
       end
     end
 
@@ -392,7 +398,7 @@ class RedisClient
     command = @command_builder.generate(command, kwargs)
     result = ensure_connected(retryable: false) do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, nil)
+        connection.call(command, nil, @deadline)
       end
     end
 
@@ -407,7 +413,7 @@ class RedisClient
     command = @command_builder.generate(command)
     result = ensure_connected(retryable: false) do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, nil)
+        connection.call(command, nil, @deadline)
       end
     end
 
@@ -423,7 +429,7 @@ class RedisClient
     error = nil
     result = ensure_connected do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, timeout)
+        connection.call(command, timeout, @deadline)
       end
     rescue ReadTimeoutError => error
       break
@@ -443,7 +449,7 @@ class RedisClient
     error = nil
     result = ensure_connected do |connection|
       @middlewares.call(command, config) do
-        connection.call(command, timeout)
+        connection.call(command, timeout, @deadline)
       end
     rescue ReadTimeoutError => error
       break
@@ -517,7 +523,7 @@ class RedisClient
       results = ensure_connected(retryable: pipeline._retryable?) do |connection|
         commands = pipeline._commands
         @middlewares.call_pipelined(commands, config) do
-          connection.call_pipelined(commands, pipeline._timeouts, exception: exception)
+          connection.call_pipelined(commands, pipeline._timeouts, @deadline, exception: exception)
         end
       end
 
@@ -537,7 +543,7 @@ class RedisClient
           if transaction = build_transaction(&block)
             commands = transaction._commands
             results = @middlewares.call_pipelined(commands, config) do
-              connection.call_pipelined(commands, nil)
+              connection.call_pipelined(commands, nil, @deadline)
             end.last
           else
             call("UNWATCH")
@@ -556,7 +562,7 @@ class RedisClient
         ensure_connected(retryable: transaction._retryable?) do |connection|
           commands = transaction._commands
           @middlewares.call_pipelined(commands, config) do
-            connection.call_pipelined(commands, nil)
+            connection.call_pipelined(commands, nil, @deadline)
           end.last
         end
       end
@@ -800,7 +806,7 @@ class RedisClient
           preferred_error = error
         end
 
-        if !@disable_reconnection && config.retry_connecting?(tries, error)
+        if !@disable_reconnection && retry_before_deadline?(tries) && config.retry_connecting?(tries, error)
           tries += 1
           retry
         else
@@ -832,7 +838,7 @@ class RedisClient
 
     if config.idle_timeout && (@last_used_at + config.idle_timeout) < RedisClient.now
       @middlewares.call(["PING"], config) do
-        @raw_connection.call(["PING"], nil)
+        @raw_connection.call(["PING"], nil, @deadline)
       rescue ConnectionError, ProtocolError
         close
         connect
@@ -843,12 +849,33 @@ class RedisClient
     @raw_connection
   end
 
+  def with_deadline_at(deadline)
+    previous_deadline = @deadline
+    @deadline = previous_deadline && previous_deadline < deadline ? previous_deadline : deadline
+    yield
+  ensure
+    @deadline = previous_deadline
+  end
+
+  def retry_before_deadline?(tries)
+    return true unless @deadline
+
+    pause = config.retriable?(tries)
+    !pause || RedisClient.now + pause < @deadline
+  end
+
   def connect
     @pid = PIDCache.pid
 
+    if @deadline && RedisClient.now >= @deadline
+      raise DeadlineExceededError, "Deadline exceeded"
+    end
+
+    config.resolve(@deadline) if config.sentinel?
+
     if @raw_connection&.revalidate
       @middlewares.connect(config) do
-        @raw_connection.reconnect
+        @raw_connection.reconnect(@deadline)
       end
     else
       @raw_connection = @middlewares.connect(config) do
@@ -857,6 +884,7 @@ class RedisClient
           connect_timeout: connect_timeout,
           read_timeout: read_timeout,
           write_timeout: write_timeout,
+          deadline: @deadline,
         )
       end
     end
@@ -875,7 +903,7 @@ class RedisClient
 
     unless prelude.empty?
       results = @middlewares.call_pipelined(prelude, config) do
-        @raw_connection.call_pipelined(prelude, nil, exception: false)
+        @raw_connection.call_pipelined(prelude, nil, @deadline, exception: false)
       end
 
       results.each do |result|
@@ -887,10 +915,10 @@ class RedisClient
       end
 
       if config.sentinel?
-        config.check_role!(results.last.first)
+        config.check_role!(results.last.first, @deadline)
       end
     end
-  rescue FailoverError, CannotConnectError => error
+  rescue FailoverError, CannotConnectError, DeadlineExceededError => error
     @raw_connection&.close
     error._set_config(config)
     raise error

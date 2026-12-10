@@ -1,5 +1,6 @@
 # Unreleased
 
+- Add `with(deadline: seconds)` to bound the total time spent in a block, raising `RedisClient::DeadlineExceededError` when exceeded.
 - hiredis-client: Fix a memory leak when a connection was closed after an error (e.g. connection lost, protocol error, failed connect).
 - hiredis-client: Fix a crash (segfault at `0x8` in `redisBufferWrite`/`redisBufferRead`) when a `pubsub` client is used concurrently by a reader and a writer thread and the connection is lost.
 - hiredis-client: Honor `write_timeout` on SSL connections when the server stops reading. Previously the write busy-looped indefinitely.

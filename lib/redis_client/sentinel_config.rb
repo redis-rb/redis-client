@@ -115,19 +115,19 @@ class RedisClient
       true
     end
 
-    def check_role!(role)
+    def check_role!(role, deadline = nil)
       unless role.is_a?(String)
         raise TypeError, "Expected role to be a string, got: #{role.inspect}"
       end
 
       if @role == :master
         unless role == "master"
-          sleep SENTINEL_DELAY
+          pause_before_deadline(deadline)
           raise FailoverError, "Expected to connect to a master, but the server is a replica"
         end
       else
         unless role == "slave"
-          sleep SENTINEL_DELAY
+          pause_before_deadline(deadline)
           raise FailoverError, "Expected to connect to a replica, but the server is a master"
         end
       end
@@ -137,6 +137,11 @@ class RedisClient
       @mutex.synchronize do
         !!@config
       end
+    end
+
+    def resolve(deadline = nil)
+      config(deadline)
+      self
     end
 
     private
@@ -152,18 +157,25 @@ class RedisClient
       end
     end
 
-    def config
+    def config(deadline = nil)
       @mutex.synchronize do
         @config ||= if @role == :master
-          resolve_master
+          resolve_master(deadline)
         else
-          resolve_replica
+          resolve_replica(deadline)
         end
       end
     end
 
-    def resolve_master
-      each_sentinel do |sentinel_client|
+    def pause_before_deadline(deadline)
+      return false if deadline && RedisClient.now + SENTINEL_DELAY >= deadline
+
+      sleep SENTINEL_DELAY
+      true
+    end
+
+    def resolve_master(deadline)
+      each_sentinel(deadline) do |sentinel_client|
         host, port = sentinel_client.call_v(["SENTINEL", "get-master-addr-by-name", @name])
         next unless host && port
 
@@ -181,8 +193,8 @@ class RedisClient
       @sentinels[sentinel_config] ||= sentinel_config.new_client
     end
 
-    def resolve_replica
-      each_sentinel do |sentinel_client|
+    def resolve_replica(deadline)
+      each_sentinel(deadline) do |sentinel_client|
         replicas = sentinel_client.call_v(["SENTINEL", "replicas", @name], &@to_list_of_hash)
         replicas.reject! do |r|
           flags = r["flags"].to_s.split(",")
@@ -199,18 +211,25 @@ class RedisClient
       raise ConnectionError, "Couldn't locate a replica for role: #{@name}"
     end
 
-    def each_sentinel
+    def each_sentinel(deadline)
       last_error = nil
 
       @sentinel_configs.dup.each do |sentinel_config|
         sentinel_client = sentinel_client(sentinel_config)
         success = true
         begin
-          yield sentinel_client
+          if deadline
+            sentinel_client.with(deadline: deadline - RedisClient.now) { yield sentinel_client }
+          else
+            yield sentinel_client
+          end
+        rescue DeadlineExceededError
+          success = false
+          raise
         rescue RedisClient::Error => error
           last_error = error
           success = false
-          sleep SENTINEL_DELAY
+          raise DeadlineExceededError, "Deadline exceeded" unless pause_before_deadline(deadline)
         ensure
           if success
             @sentinel_configs.unshift(@sentinel_configs.delete(sentinel_config))

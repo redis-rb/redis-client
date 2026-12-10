@@ -100,6 +100,171 @@ class RedisClient
       end
     end
 
+    def test_deadline
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      @redis.with(deadline: 0.1) do
+        Toxiproxy[/redis/].downstream(:latency, latency: 2_000).apply do
+          assert_timeout RedisClient::DeadlineExceededError do
+            @redis.call("PING")
+          end
+        end
+      end
+    end
+
+    def test_nested_deadline_cannot_extend_the_outer_one
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      start = RedisClient.now
+      @redis.with(deadline: 0.1) do
+        @redis.with(deadline: 5) do
+          assert_raises RedisClient::DeadlineExceededError do
+            @redis.call("BLPOP", "nested-deadline-list", "1")
+          end
+        end
+      end
+      assert_operator RedisClient.now - start, :<, 0.5
+    end
+
+    def test_nested_shorter_deadline_applies_then_restores_the_outer_one
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      @redis.with(deadline: 5) do
+        @redis.with(deadline: 0.1) do
+          assert_raises RedisClient::DeadlineExceededError do
+            @redis.call("BLPOP", "nested-deadline-list", "1")
+          end
+        end
+        assert_nil @redis.call("BLPOP", "nested-deadline-list", "0.2")
+      end
+    end
+
+    def test_deadline_error_includes_the_server_url
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      @redis.with(deadline: 0.1) do
+        error = assert_raises RedisClient::DeadlineExceededError do
+          @redis.call("BLPOP", "deadline-list", "1")
+        end
+        assert_includes error.message, @redis.config.server_url
+      end
+    end
+
+    def test_deadline_with_nil_read_timeout
+      @redis.call("PING") # pre-connect
+      @redis.read_timeout = nil
+      @redis.with(deadline: 0.1) do
+        assert_raises RedisClient::DeadlineExceededError do
+          @redis.call("BLPOP", "deadline-list", "1")
+        end
+      end
+    end
+
+    def test_expired_deadline_does_not_send_the_command
+      @redis.call("DEL", "deadline-counter")
+      client_id = @redis.call("CLIENT", "ID")
+
+      @redis.with(deadline: 0) do
+        assert_raises RedisClient::DeadlineExceededError do
+          @redis.call("INCR", "deadline-counter")
+        end
+        assert_raises RedisClient::DeadlineExceededError do
+          @redis.pipelined { |pipeline| pipeline.call("INCR", "deadline-counter") }
+        end
+      end
+
+      assert_nil @redis.call("GET", "deadline-counter")
+      assert_equal client_id, @redis.call("CLIENT", "ID")
+    end
+
+    def test_expired_deadline_while_connecting
+      client = new_client(id: "deadline-prelude")
+      client.with(deadline: 0) do
+        assert_raises RedisClient::DeadlineExceededError do
+          client.call("PING")
+        end
+      end
+
+      assert_equal "deadline-prelude", client.call("CLIENT", "GETNAME")
+    ensure
+      client&.close
+    end
+
+    def test_deadline_aborts_the_server_side_blocking_command
+      @redis.call("DEL", "deadline-queue")
+      client = new_client(timeout: 5)
+      client_id = client.call("CLIENT", "ID")
+      client.with(deadline: 0.1) do
+        assert_raises DeadlineExceededError do
+          client.call("BLPOP", "deadline-queue", 1)
+        end
+      end
+
+      # The server notices the closed socket asynchronously.
+      wait_until = RedisClient.now + 0.5
+      sleep 0.01 until @redis.call("CLIENT", "LIST", "ID", client_id).empty? || RedisClient.now > wait_until
+      assert_equal "", @redis.call("CLIENT", "LIST", "ID", client_id)
+
+      @redis.call("LPUSH", "deadline-queue", "job")
+      assert_equal ["job"], @redis.call("LRANGE", "deadline-queue", 0, -1)
+    ensure
+      client&.close
+    end
+
+    def test_deadline_refuses_blocking_calls_that_cannot_fit
+      @redis.call("DEL", "deadline-queue")
+      client_id = @redis.call("CLIENT", "ID")
+      @redis.with(deadline: 0.5) do
+        [1, 0, false].each do |timeout|
+          error = assert_raises DeadlineExceededError do
+            @redis.blocking_call(timeout, "BLPOP", "deadline-queue", timeout || 0)
+          end
+          assert_includes error.message, "blocking timeout"
+        end
+
+        assert_raises DeadlineExceededError do
+          @redis.pipelined do |pipeline|
+            pipeline.blocking_call(0.3, "BLPOP", "deadline-queue", 0.3)
+            pipeline.blocking_call(0.3, "BLPOP", "deadline-queue", 0.3)
+          end
+        end
+
+        assert_nil @redis.blocking_call(0.1, "BLPOP", "deadline-queue", 0.1)
+      end
+      assert_equal client_id, @redis.call("CLIENT", "ID")
+    end
+
+    def test_deadline_while_reading_a_pipeline
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      Toxiproxy[/redis/].downstream(:latency, latency: 2_000).apply do
+        @redis.with(deadline: 0.2) do
+          assert_timeout RedisClient::DeadlineExceededError do
+            @redis.pipelined do |pipeline|
+              pipeline.call("SET", "deadline-pipeline", "1")
+              pipeline.call("GET", "deadline-pipeline")
+            end
+          end
+        end
+      end
+      assert_equal "1", @redis.call("GET", "deadline-pipeline")
+    end
+
+    def test_deadline_while_reading_a_transaction
+      @redis.call("PING") # pre-connect
+      @redis.timeout = 5
+      Toxiproxy[/redis/].downstream(:latency, latency: 2_000).apply do
+        @redis.with(deadline: 0.2) do
+          assert_timeout RedisClient::DeadlineExceededError do
+            @redis.multi do |transaction|
+              transaction.call("SET", "deadline-multi", "1")
+            end
+          end
+        end
+      end
+      assert_equal "1", @redis.call("GET", "deadline-multi")
+    end
+
     def test_tcp_downstream_latency
       @redis.call("PING") # pre-connect
       Toxiproxy[/redis/].downstream(:latency, latency: 2_000).apply do
@@ -344,6 +509,61 @@ class RedisClient
   class TCPConnectionTest < RedisClientTestCase
     include ClientTestHelper
     include ConnectionTests
+
+    def test_deadline_caps_the_ssl_handshake
+      tcp_server = TCPServer.new("127.0.0.1", 0)
+      client = new_client(**ssl_config, host: "127.0.0.1", port: tcp_server.addr[1], connect_timeout: 2)
+
+      start = RedisClient.now
+      client.with(deadline: 0.2) do
+        assert_raises DeadlineExceededError do
+          client.call("PING")
+        end
+      end
+      assert_operator RedisClient.now - start, :<, 1
+    ensure
+      tcp_server&.close
+    end
+
+    def test_deadline_while_writing
+      tcp_server = TCPServer.new("127.0.0.1", 0)
+      session = nil
+      server_thread = Thread.new do
+        session = tcp_server.accept
+        session.readpartial(4096) # HELLO
+        session.write("%0\r\n")
+        sleep # never read again, so the client's socket buffer fills up
+      end
+
+      client = new_client(host: "127.0.0.1", port: tcp_server.addr[1], write_timeout: 5, reconnect_attempts: 0)
+      start = RedisClient.now
+      client.with(deadline: 0.3) do
+        assert_raises DeadlineExceededError do
+          client.call("SET", "large", "x" * 20_000_000)
+        end
+      end
+      assert_operator RedisClient.now - start, :<, 1
+    ensure
+      client&.close
+      server_thread&.kill
+      session&.close
+      tcp_server&.close
+    end
+
+    def test_deadline_skips_retries_that_would_overrun_it
+      tcp_server = TCPServer.new("127.0.0.1", 0)
+      port = tcp_server.addr[1]
+      tcp_server.close
+      client = new_client(host: "127.0.0.1", port: port, reconnect_attempts: [1.0])
+
+      start = RedisClient.now
+      client.with(deadline: 0.3) do
+        assert_raises CannotConnectError do
+          client.call("PING")
+        end
+      end
+      assert_operator RedisClient.now - start, :<, 0.5
+    end
 
     def test_connecting_to_a_ssl_server
       client = new_client(**ssl_config, ssl: false)

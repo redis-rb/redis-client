@@ -12,9 +12,9 @@ class RedisClient
       @server_key = nil
     end
 
-    def reconnect
+    def reconnect(deadline = nil)
       close
-      connect
+      connect(deadline)
     end
 
     def close
@@ -31,10 +31,11 @@ class RedisClient
       end
     end
 
-    def call(command, timeout)
+    def call(command, timeout, deadline = nil)
+      check_blocking_deadline!(timeout, deadline) if deadline
       @pending_reads += 1
-      write(command)
-      result = read(connection_timeout(timeout))
+      write(command, deadline)
+      result = read(connection_timeout(timeout), deadline)
       @pending_reads -= 1
       if result.is_a?(Error)
         result._set_command(command)
@@ -44,19 +45,32 @@ class RedisClient
       else
         result
       end
+    rescue DeadlineExceededError
+      abandon_pending_reads
+      raise
     end
 
-    def call_pipelined(commands, timeouts, exception: true)
+    def call_pipelined(commands, timeouts, deadline = nil, exception: true)
+      if deadline
+        blocking_timeouts = timeouts&.compact
+        if blocking_timeouts.nil? || blocking_timeouts.empty?
+          check_deadline!(deadline)
+        elsif blocking_timeouts.any? { |timeout| !timeout || timeout == 0 }
+          check_blocking_deadline!(0, deadline)
+        else
+          check_blocking_deadline!(blocking_timeouts.sum, deadline)
+        end
+      end
       first_error = last_error = nil
 
       size = commands.size
       results = Array.new(commands.size)
       @pending_reads += size
-      write_multi(commands)
+      write_multi(commands, deadline)
 
       size.times do |index|
         timeout = timeouts && timeouts[index]
-        result = read(connection_timeout(timeout))
+        result = read(connection_timeout(timeout), deadline)
         @pending_reads -= 1
 
         # A multi/exec command can return an array of results.
@@ -83,6 +97,47 @@ class RedisClient
       else
         results
       end
+    rescue DeadlineExceededError
+      abandon_pending_reads
+      raise
+    end
+
+    def abandon_pending_reads
+      close if @pending_reads > 0
+    end
+
+    # A blocking command that may outlast the deadline is refused rather than
+    # aborted mid-flight, as the server could still consume data (e.g. BLPOP).
+    def check_blocking_deadline!(timeout, deadline)
+      remaining = check_deadline!(deadline)
+      return remaining if timeout.nil?
+
+      if !timeout || timeout == 0 || timeout > remaining
+        error = DeadlineExceededError.with_config(
+          "Deadline exceeded: blocking timeout of #{timeout.inspect} doesn't fit in the #{remaining.round(3)}s left",
+          config,
+        )
+        error._set_retry_attempt(@retry_attempt)
+        raise error
+      end
+      remaining
+    end
+
+    def check_deadline!(deadline)
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if remaining <= 0
+        error = DeadlineExceededError.with_config("Deadline exceeded", config)
+        error._set_retry_attempt(@retry_attempt)
+        raise error
+      end
+      remaining
+    end
+
+    def deadline_timeout(timeout, deadline)
+      return timeout unless deadline
+
+      remaining = check_deadline!(deadline)
+      timeout && timeout < remaining ? timeout : remaining
     end
 
     def connection_timeout(timeout)

@@ -533,6 +533,43 @@ RedisClient.config(
 
 All timeout values are specified in seconds.
 
+### Deadlines
+
+Timeouts apply to each individual operation, they're useful to protect from a slow or unavailable server.
+
+However they don't bound the total time spent on a unit of work such as a web request or a background job.
+For instance with a 1 second `read_timeout`, a web request issuing 20 commands against a degraded server
+could still take up to 20 seconds, even though no individual command ever timed out.
+
+Deadlines solve this by setting a time budget for the whole unit of work: every operation performed inside it
+waits at most until the deadline, even if its own timeout would allow it to wait longer. Typically a deadline is set once,
+around the whole request or job, so that all the commands it issues share the same budget.
+
+To set a deadline, pass a `deadline:` in seconds to `#with`:
+
+```ruby
+redis.with(deadline: 0.5) do |r|
+  r.call("GET", "key")
+  r.call("SET", "other-key", "value")
+end
+```
+
+This works the same with plain clients, pools, and decorated clients.
+
+The deadline covers everything inside the block: connecting, retries, every read and write, and for pools,
+the time spent waiting to check out a connection. Individual timeouts still apply, but they are shortened so as not to
+exceed the deadline.
+
+When the deadline is reached, `RedisClient::DeadlineExceededError` is raised. If the deadline has already passed,
+the command isn't sent to the server at all.
+
+Blocking commands are refused upfront if their timeout doesn't fit in the time left (or if they have no timeout), since
+aborting them midway could lose data, e.g. an element popped by `BLPOP` after the client gave up.
+
+`RedisClient::DeadlineExceededError` is not a subclass of `RedisClient::ConnectionError`: it isn't retried,
+and it doesn't count toward the [circuit breaker](#circuit-breaker). Code that rescues `RedisClient::ConnectionError` to handle Redis being unavailable
+may want to rescue it too.
+
 ### Reconnection
 
 `redis-client` support automatic reconnection after network errors via the `reconnect_attempts:` configuration option.

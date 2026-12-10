@@ -5,6 +5,7 @@ require "connection_pool"
 class RedisClient
   class Pooled
     EMPTY_HASH = {}.freeze
+    POOL_DEFAULT_TIMEOUT = 5 # connection_pool's default checkout timeout
 
     include Common
 
@@ -23,13 +24,30 @@ class RedisClient
     end
 
     def with(options = EMPTY_HASH)
+      if (seconds = options[:deadline])
+        deadline = RedisClient.now + seconds
+        checkout_timeout = options[:timeout] || @pool_kwargs.fetch(:timeout, POOL_DEFAULT_TIMEOUT)
+        options = options.dup
+        options.delete(:deadline)
+        if seconds < checkout_timeout
+          checkout_capped = true
+          options[:timeout] = seconds
+        end
+      end
+
       pool.with(**options) do |client|
         client.connect_timeout = connect_timeout
         client.read_timeout = read_timeout
         client.write_timeout = write_timeout
-        yield client
+        if deadline
+          client.with(deadline: deadline - RedisClient.now) { yield client }
+        else
+          yield client
+        end
       end
     rescue ConnectionPool::TimeoutError => error
+      raise DeadlineExceededError.with_config("Deadline exceeded", config) if checkout_capped
+
       raise CheckoutTimeoutError, "Couldn't checkout a connection in time: #{error.message}"
     end
     alias_method :then, :with
