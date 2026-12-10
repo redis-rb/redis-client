@@ -76,6 +76,10 @@ module Servers
     def real_tls_port
       real_port + 10_000
     end
+
+    def ports
+      super + [tls_port, real_tls_port]
+    end
   end
 
   REDIS = RedisManager.new(

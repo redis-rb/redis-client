@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "pathname"
+require "socket"
+require "tmpdir"
 
 class ServerManager
   ROOT = Pathname.new(File.expand_path("../../", __dir__))
@@ -27,8 +29,47 @@ class ServerManager
     end
   end
 
+  # Past 50 slots the 200-port strides start landing on other servers' base ports.
+  MAX_PORT_SLOTS = 50
+
   @worker_index = nil
+  @port_slot = nil
+  @port_slot_lock = nil
   singleton_class.attr_accessor :worker_index
+  singleton_class.attr_writer :port_slot
+
+  class << self
+    def port_slot
+      @port_slot || worker_index.to_i
+    end
+
+    def claim_port_slot(servers, first: worker_index.to_i)
+      (first...MAX_PORT_SLOTS).each do |slot|
+        lock = File.open(File.join(Dir.tmpdir, "redis-client-test-port-slot-#{slot}.lock"), File::RDWR | File::CREAT)
+        if lock.flock(File::LOCK_EX | File::LOCK_NB)
+          self.port_slot = slot
+          if servers.flat_map(&:ports).none? { |port| port_in_use?(port) }
+            @port_slot_lock&.close
+            @port_slot_lock = lock
+            return slot
+          end
+        end
+        lock.close
+      end
+      raise "No free port slot for test servers"
+    end
+
+    private
+
+    def port_in_use?(port)
+      TCPSocket.new("127.0.0.1", port).close
+      true
+    rescue Errno::ECONNREFUSED
+      false
+    rescue SystemCallError
+      true
+    end
+  end
 
   module NullIO
     extend self
@@ -59,7 +100,11 @@ class ServerManager
   end
 
   def port_offset
-    worker_index.to_i * 200
+    ServerManager.port_slot * 200
+  end
+
+  def ports
+    [port, real_port].uniq
   end
 
   def port
@@ -161,6 +206,10 @@ end
 class ServerList
   def initialize(*servers)
     @servers = servers
+  end
+
+  def claim_port_slot
+    ServerManager.claim_port_slot(@servers)
   end
 
   def silence

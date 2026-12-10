@@ -11,6 +11,7 @@ Megatest.config do |c|
     Servers::SENTINEL_TESTS.shutdown
 
     ServerManager.worker_index = index
+    Servers.all.claim_port_slot
     Toxiproxy.host = "http://#{Servers::HOST}:#{Servers::TOXIPROXY.port}"
     unless Servers.all.prepare
       puts "worker #{index} failed setup"
