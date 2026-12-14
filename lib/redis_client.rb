@@ -936,6 +936,9 @@ class RedisClient
     else
       raise
     end
+  rescue Exception
+    @raw_connection&.close
+    raise
   end
 end
 
