@@ -712,6 +712,31 @@ class RedisClient
       end
     end
 
+    def test_lost_connection_does_not_break_other_connections
+      context = OpenSSL::SSL::SSLContext.new
+      context.cert = OpenSSL::X509::Certificate.new(File.read(Servers::CERTS_PATH.join("redis.crt")))
+      context.key = OpenSSL::PKey.read(File.read(Servers::CERTS_PATH.join("redis.key")))
+      tcp_server = TCPServer.new("127.0.0.1", 0)
+      ssl_server = OpenSSL::SSL::SSLServer.new(tcp_server, context)
+
+      server_thread = Thread.new do
+        session = ssl_server.accept
+        session.readpartial(1024)
+        session.io.close # close the socket without a TLS close_notify
+      end
+
+      other_client = new_client(port: tcp_server.addr[1], protocol: 2)
+      assert_raises ConnectionError do
+        other_client.call("PING")
+      end
+
+      # The reply takes a while, so the first read has to wait for it.
+      assert_nil @redis.blocking_call(1, "BLPOP", "list", 0.1)
+    ensure
+      server_thread&.kill
+      tcp_server&.close
+    end
+
     def test_write_timeout_when_server_stops_reading
       context = OpenSSL::SSL::SSLContext.new
       context.cert = OpenSSL::X509::Certificate.new(File.read(Servers::CERTS_PATH.join("redis.crt")))

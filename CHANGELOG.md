@@ -1,5 +1,7 @@
 # Unreleased
 
+- hiredis-client: Fix healthy SSL connections failing with `Resource temporarily unavailable` after another connection in the same thread was lost.
+
 # 0.32.0
 
 - Add `with(deadline: seconds)` to bound the total time spent in a block, raising `RedisClient::DeadlineExceededError` when exceeded.
