@@ -229,7 +229,7 @@ class RedisClient
             # SSLSocket always clear the provided buffer, even when it didn't
             # read anything. So we need to reset the offset accordingly.
             if empty_buffer && @buffer.empty?
-              @offset -= buffer_size
+              @offset = start
             end
 
             read_timeout = clamp(@read_timeout, deadline)
@@ -244,7 +244,7 @@ class RedisClient
             # SSLSocket always clear the provided buffer, even when it didn't
             # read anything. So we need to reset the offset accordingly.
             if empty_buffer && @buffer.empty?
-              @offset -= buffer_size
+              @offset = start
             end
 
             write_timeout = clamp(@write_timeout, deadline)

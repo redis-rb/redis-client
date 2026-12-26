@@ -1,5 +1,6 @@
 # Unreleased
 
+- Fix `PubSub#next_event` raising `ProtocolError` over TLS when it timed out while a TLS record was only partially received.
 - Fix `RedisClient#multi(watch:)` leaving the keys watched when its block is left with `break`, `return` or `throw`. The next transaction on that connection could be aborted because of it.
 - hiredis-client: Fix healthy SSL connections failing with `Resource temporarily unavailable` after another connection in the same thread was lost.
 
