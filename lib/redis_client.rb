@@ -539,19 +539,22 @@ class RedisClient
       # has to be redone.
       ensure_connected(retryable: false) do |connection|
         call("WATCH", *watch)
+        completed = false
         begin
-          if transaction = build_transaction(&block)
+          results = if transaction = build_transaction(&block)
             commands = transaction._commands
-            results = @middlewares.call_pipelined(commands, config) do
+            @middlewares.call_pipelined(commands, config) do
               connection.call_pipelined(commands, nil, @deadline)
             end.last
           else
             call("UNWATCH")
             []
           end
-        rescue
-          call("UNWATCH") if connected? && watch
-          raise
+          completed = true
+          results
+        ensure
+          # Not a rescue, as the block can also be left with `break`, `return` or `throw`.
+          call("UNWATCH") if !completed && connected?
         end
       end
     else
