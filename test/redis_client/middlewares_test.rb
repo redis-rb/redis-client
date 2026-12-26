@@ -69,6 +69,14 @@ class RedisClient
       ]
     end
 
+    def test_multi_watch_instrumentation
+      @redis.multi(watch: ["foo"]) do |transaction|
+        transaction.call("PING")
+      end
+      commands = TestMiddleware.calls.map { |call| call[2] }
+      assert_equal [["WATCH", "foo"], [["MULTI"], ["PING"], ["EXEC"]]], commands
+    end
+
     def test_final_errors
       client = new_client(reconnect_attempts: 1)
       simulate_network_errors(client, ["PING"]) do

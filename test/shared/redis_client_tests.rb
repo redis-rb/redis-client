@@ -510,6 +510,27 @@ module RedisClientTests
     assert_equal "3", @redis.call("GET", "foo")
   end
 
+  def test_left_transaction_watch_reset
+    other_client = new_client
+
+    @redis.multi(watch: ["foo"]) { |_t| break }
+
+    result = @redis.multi do |transaction|
+      other_client.call("SET", "foo", "2")
+      transaction.call("SET", "foo", "3")
+    end
+    assert_equal ["OK"], result
+    assert_equal "3", @redis.call("GET", "foo")
+  end
+
+  def test_left_transaction_after_connection_closed
+    result = @redis.multi(watch: ["foo"]) do |_t|
+      @redis.close
+      break :left
+    end
+    assert_equal :left, result
+  end
+
   def test_call_timeout_false
     thr = Thread.start do
       client = new_client
