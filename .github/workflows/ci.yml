@@ -38,7 +38,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
       - name: Delete Gemfile.lock
-        if: ${{ matrix.ruby == 'ruby-head' }}
+        if: ${{ matrix.ruby.to_f < 3.1 }}
         run: rm -f Gemfile.lock
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
