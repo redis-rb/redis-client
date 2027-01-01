@@ -1,5 +1,6 @@
 # Unreleased
 
+- Percent-decode the username of a `url:`, like the password. A username that has to be encoded in a URL, such as `app@example.com`, was sent encoded and failed to authenticate.
 - Fix `RedisClient#multi(watch:)` leaving the keys watched when its block is left with `break`, `return` or `throw`. The next transaction on that connection could be aborted because of it.
 - hiredis-client: Fix healthy SSL connections failing with `Resource temporarily unavailable` after another connection in the same thread was lost.
 
