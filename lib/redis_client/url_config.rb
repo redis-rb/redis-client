@@ -47,7 +47,11 @@ class RedisClient
     end
 
     def username
-      uri.user if uri.password && !uri.user.empty?
+      return unless uri.password && !uri.user.empty?
+
+      # Redis usernames can't contain spaces, so unlike in the password a "+"
+      # is kept as is rather than decoded as a space.
+      URI.decode_www_form_component(uri.user.gsub("+", "%2B"))
     end
 
     def password

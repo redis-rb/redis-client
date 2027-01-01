@@ -180,6 +180,22 @@ class RedisClient
       assert_equal [%w[HELLO 3 AUTH default p@ssw0rd], %w[SELECT 12]], config.connection_prelude
     end
 
+    def test_percent_encoded_username_uri
+      config = Config.new(url: "redis://app%40example.com:p%40ssw0rd@example.com")
+      assert_equal "app@example.com", config.username
+      assert_equal "p@ssw0rd", config.password
+      assert_equal [%w[HELLO 3 AUTH app@example.com p@ssw0rd]], config.connection_prelude
+
+      config = Config.new(url: "redis://svc%3Aread:password@example.com")
+      assert_equal "svc:read", config.username
+    end
+
+    def test_plus_in_username_uri
+      config = Config.new(url: "redis://svc+app:password@example.com")
+      assert_equal "svc+app", config.username
+      assert_equal [%w[HELLO 3 AUTH svc+app password]], config.connection_prelude
+    end
+
     def test_rediss_url
       config = Config.new(url: "rediss://example.com")
       assert_equal "example.com", config.host
