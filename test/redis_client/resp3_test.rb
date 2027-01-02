@@ -228,6 +228,21 @@ class RedisClient
       assert_parses "Some string", "=15\r\ntxt:Some string\r\n"
     end
 
+    def test_load_blob_error
+      assert_parses(nil, "!20\r\nERR something\r\nwrong\r\n") do |actual|
+        assert_instance_of CommandError, actual
+        assert_equal "ERR something\r\nwrong", actual.message
+        assert_equal "ERR", actual.code
+      end
+    end
+
+    def test_load_blob_error_with_known_code
+      assert_parses(nil, "!24\r\nWRONGTYPE Operation oops\r\n") do |actual|
+        assert_instance_of WrongTypeError, actual
+        assert_equal "WRONGTYPE", actual.code
+      end
+    end
+
     private
 
     def assert_parses(expected, payload, io_class: StringIO)

@@ -147,6 +147,8 @@ class RedisClient
         parse_null(io, deadline)
       elsif type == 45 # '-'.ord
         parse_error(io, deadline)
+      elsif type == 33 # '!'.ord
+        parse_blob_error(io, deadline)
       elsif type == 44 # ','.ord
         parse_double(io, deadline)
       elsif type == 35 # '#'.ord
@@ -174,6 +176,13 @@ class RedisClient
 
     def parse_error(io, deadline)
       CommandError.parse(parse_string(io, deadline))
+    end
+
+    # Blob errors carry the message as a bulk string, so it may contain
+    # CRLF. Like simple errors, they are returned as a CommandError for
+    # the caller to raise, with the error code mapped the same way.
+    def parse_blob_error(io, deadline)
+      CommandError.parse(parse_blob(io, deadline))
     end
 
     def parse_boolean(io, deadline)
